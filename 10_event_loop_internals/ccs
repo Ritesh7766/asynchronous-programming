@@ -1,0 +1,359 @@
+from collections import deque
+import errno
+from itertools import count
+import heapq
+import os
+import selectors
+import socket
+import time
+from typing import Any, Callable, Coroutine, Generator
+
+
+class Future:
+    """Represents an eventual result resolved by a callback on the event loop."""
+
+    def __init__(self, loop: "MyEventLoop") -> None:
+        self._loop = loop
+        self._done = False
+        self._result: Any = None
+        self._exception: BaseException | None = None
+        self._callbacks: list[Callable[["Future"], None]] = []
+
+    def done(self) -> bool:
+        return self._done
+
+    def add_done_callback(self, cb: Callable[["Future"], None]) -> None:
+        if self._done:
+            self._loop.call_soon(cb, self)
+        else:
+            self._callbacks.append(cb)
+
+    def set_result(self, result: Any) -> None:
+        if self._done:
+            raise RuntimeError("Future already resolved")
+        self._result = result
+        self._done = True
+        for cb in self._callbacks:
+            self._loop.call_soon(cb, self)
+        self._callbacks.clear()
+
+    def set_exception(self, exc: BaseException) -> None:
+        if self._done:
+            raise RuntimeError("Future already resolved")
+        self._exception = exc
+        self._done = True
+        for cb in self._callbacks:
+            self._loop.call_soon(cb, self)
+        self._callbacks.clear()
+
+    def result(self) -> Any:
+        if not self._done:
+            raise RuntimeError("Result is not ready")
+        if self._exception is not None:
+            raise self._exception
+        return self._result
+
+    def __await__(self) -> Generator["Future", None, Any]:
+        # If not done, yield `self` all the way up to Task._step(), suspending the coroutine.
+        if not self._done:
+            yield self
+        return self.result()
+
+
+class Task(Future):
+    """Drives a coroutine forward step-by-step each time an awaited Future resolves."""
+
+    def __init__(self, coro: Coroutine[Any, Any, Any], loop: "MyEventLoop") -> None:
+        super().__init__(loop)
+        self._coro = coro
+        # Schedule the first step on the loop rather than running synchronously
+        self._loop.call_soon(self._step)
+
+    def _step(self, exc: BaseException | None = None) -> None:
+        try:
+            if exc is not None:
+                yielded = self._coro.throw(exc)
+            else:
+                yielded = self._coro.send(None)
+        except StopIteration as stop:
+            # Coroutine hit `return value`
+            self.set_result(stop.value)
+            return
+        except BaseException as err:
+            # Unhandled exception inside coroutine
+            self.set_exception(err)
+            return
+
+        if isinstance(yielded, Future):
+            yielded.add_done_callback(self._wakeup)
+        else:
+            self._loop.call_soon(
+                self._step,
+                RuntimeError(f"Task awaited an unsupported object: {yielded!r}"),
+            )
+
+    def _wakeup(self, fut: Future) -> None:
+        try:
+            fut.result()
+        except BaseException as exc:
+            self._step(exc)
+        else:
+            self._step()
+
+
+class MyEventLoop:
+    def __init__(self) -> None:
+        self._ready: deque[tuple[Callable[..., Any], tuple[Any, ...]]] = deque()
+        self._scheduled: list[tuple[float, int, Callable[..., Any], tuple[Any, ...]]] = []
+        self._seq = count()
+        self._selector = selectors.DefaultSelector()
+        self._stopping = False
+
+    def call_soon(self, cb: Callable[..., Any], *args: Any) -> None:
+        self._ready.append((cb, args))
+
+    def call_later(self, delay: float, cb: Callable[..., Any], *args: Any) -> None:
+        deadline = time.monotonic() + max(0.0, delay)
+        heapq.heappush(self._scheduled, (deadline, next(self._seq), cb, args))
+
+    def create_task(self, coro: Coroutine[Any, Any, Any]) -> Task:
+        return Task(coro, self)
+
+    # --- Selector I/O registration ---
+
+    def add_reader(self, fd: Any, cb: Callable[..., Any], *args: Any) -> None:
+        try:
+            key = self._selector.get_key(fd)
+        except KeyError:
+            self._selector.register(fd, selectors.EVENT_READ, ((cb, args), None))
+        else:
+            _, writer = key.data
+            self._selector.modify(fd, key.events | selectors.EVENT_READ, ((cb, args), writer))
+
+    def remove_reader(self, fd: Any) -> None:
+        try:
+            key = self._selector.get_key(fd)
+        except KeyError:
+            return
+        _, writer = key.data
+        if writer is None:
+            self._selector.unregister(fd)
+        else:
+            self._selector.modify(fd, selectors.EVENT_WRITE, (None, writer))
+
+    def add_writer(self, fd: Any, cb: Callable[..., Any], *args: Any) -> None:
+        try:
+            key = self._selector.get_key(fd)
+        except KeyError:
+            self._selector.register(fd, selectors.EVENT_WRITE, (None, (cb, args)))
+        else:
+            reader, _ = key.data
+            self._selector.modify(fd, key.events | selectors.EVENT_WRITE, (reader, (cb, args)))
+
+    def remove_writer(self, fd: Any) -> None:
+        try:
+            key = self._selector.get_key(fd)
+        except KeyError:
+            return
+        reader, _ = key.data
+        if reader is None:
+            self._selector.unregister(fd)
+        else:
+            self._selector.modify(fd, selectors.EVENT_READ, (reader, None))
+
+    # --- Core Event Loop Tick ---
+
+    def _run_once(self) -> None:
+        # 1. Promote expired timers into the ready queue
+        now = time.monotonic()
+        while self._scheduled and self._scheduled[0][0] <= now:
+            _, _, cb, args = heapq.heappop(self._scheduled)
+            self._ready.append((cb, args))
+
+        # 2. Calculate how long the OS selector can safely block
+        if self._ready or self._stopping:
+            timeout: float | None = 0.0
+        elif self._scheduled:
+            timeout = max(0.0, self._scheduled[0][0] - time.monotonic())
+        else:
+            timeout = None  # Block until an I/O event arrives
+
+        # 3. Poll the OS for socket readiness (or sleep until next timer)
+        if self._selector.get_map():
+            for key, mask in self._selector.select(timeout):
+                reader, writer = key.data
+                if (mask & selectors.EVENT_READ) and reader is not None:
+                    self._ready.append(reader)
+                if (mask & selectors.EVENT_WRITE) and writer is not None:
+                    self._ready.append(writer)
+        elif timeout is not None and timeout > 0.0:
+            time.sleep(timeout)
+
+        # 4. Run callbacks queued for this tick (snapshot length to prevent starvation)
+        for _ in range(len(self._ready)):
+            cb, args = self._ready.popleft()
+            cb(*args)
+
+    def run_until_complete(self, coro: Coroutine[Any, Any, Any]) -> Any:
+        self._stopping = False
+        main_task = self.create_task(coro)
+        main_task.add_done_callback(lambda _: setattr(self, "_stopping", True))
+        while not self._stopping:
+            self._run_once()
+        return main_task.result()
+
+    def close(self) -> None:
+        self._selector.close()
+
+
+# --- High-Level Async Primitives ---
+
+def sleep(loop: MyEventLoop, delay: float) -> Future:
+    fut = Future(loop)
+    loop.call_later(delay, fut.set_result, None)
+    return fut
+
+
+async def gather(loop: MyEventLoop, *coros: Coroutine[Any, Any, Any]) -> list[Any]:
+    tasks = [loop.create_task(c) for c in coros]
+    return [await t for t in tasks]
+
+
+# --- Non-Blocking Socket Helpers ---
+
+def sock_accept(loop: MyEventLoop, server_sock: socket.socket) -> Future:
+    fut = Future(loop)
+
+    def _on_accept() -> None:
+        try:
+            conn, addr = server_sock.accept()
+        except BlockingIOError:
+            return
+        loop.remove_reader(server_sock)
+        conn.setblocking(False)
+        fut.set_result((conn, addr))
+
+    loop.add_reader(server_sock, _on_accept)
+    return fut
+
+
+def sock_connect(loop: MyEventLoop, sock: socket.socket, addr: tuple[str, int]) -> Future:
+    fut = Future(loop)
+    err = sock.connect_ex(addr)
+    if err == 0:
+        fut.set_result(None)
+        return fut
+    if err not in (errno.EINPROGRESS, errno.EWOULDBLOCK):
+        fut.set_exception(OSError(err, os.strerror(err)))
+        return fut
+
+    def _on_connect() -> None:
+        loop.remove_writer(sock)
+        so_err = sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+        if so_err != 0:
+            fut.set_exception(OSError(so_err, os.strerror(so_err)))
+        else:
+            fut.set_result(None)
+
+    loop.add_writer(sock, _on_connect)
+    return fut
+
+
+def sock_recv(loop: MyEventLoop, sock: socket.socket, nbytes: int) -> Future:
+    fut = Future(loop)
+
+    def _on_read() -> None:
+        try:
+            data = sock.recv(nbytes)
+        except BlockingIOError:
+            return
+        loop.remove_reader(sock)
+        fut.set_result(data)
+
+    loop.add_reader(sock, _on_read)
+    return fut
+
+
+async def sock_sendall(loop: MyEventLoop, sock: socket.socket, data: bytes) -> None:
+    view = memoryview(data)
+    total_sent = 0
+    while total_sent < len(view):
+        try:
+            sent = sock.send(view[total_sent:])
+            total_sent += sent
+        except BlockingIOError:
+            fut = Future(loop)
+
+            def _on_write(f: Future = fut) -> None:
+                loop.remove_writer(sock)
+                if not f.done():
+                    f.set_result(None)
+
+            loop.add_writer(sock, _on_write)
+            await fut
+
+
+# --- Demo: Concurrent TCP Echo Server + 3 Clients on 1 Thread ---
+
+async def handle_client(loop: MyEventLoop, conn: socket.socket, client_id: int) -> None:
+    try:
+        while True:
+            data = await sock_recv(loop, conn, 1024)
+            if not data:
+                break
+            await sock_sendall(loop, conn, b"echo: " + data)
+    finally:
+        conn.close()
+
+
+async def run_echo_server(loop: MyEventLoop, server_sock: socket.socket, expected_clients: int) -> None:
+    for cid in range(expected_clients):
+        conn, _ = await sock_accept(loop, server_sock)
+        loop.create_task(handle_client(loop, conn, cid))
+
+
+async def run_client(loop: MyEventLoop, addr: tuple[str, int], name: str, delay: float) -> str:
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.setblocking(False)
+    try:
+        await sock_connect(loop, sock, addr)
+        await sleep(loop, delay)  # Stagger requests concurrently
+        await sock_sendall(loop, sock, f"hello from {name}".encode())
+        reply = await sock_recv(loop, sock, 1024)
+        print(f"[{name}] received -> {reply.decode()!r}")
+        return reply.decode()
+    finally:
+        sock.close()
+
+
+async def main(loop: MyEventLoop) -> None:
+    server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    server.bind(("127.0.0.1", 0))  # Bind to an available OS port
+    server.listen(16)
+    server.setblocking(False)
+    addr = server.getsockname()
+
+    try:
+        server_task = loop.create_task(run_echo_server(loop, server, expected_clients=3))
+        t0 = time.perf_counter()
+
+        # All three sleep delays (0.3s, 0.2s, 0.1s) overlap concurrently
+        await gather(
+            loop,
+            run_client(loop, addr, "client-A", 0.30),
+            run_client(loop, addr, "client-B", 0.20),
+            run_client(loop, addr, "client-C", 0.10),
+        )
+        await server_task
+        print(f"All 3 clients finished in {time.perf_counter() - t0:.3f}s")
+    finally:
+        server.close()
+
+
+if __name__ == "__main__":
+    event_loop = MyEventLoop()
+    try:
+        event_loop.run_until_complete(main(event_loop))
+    finally:
+        event_loop.close()
